@@ -55,7 +55,6 @@ jobs:
           SOURCES = (
               "Eateste/intake-public",
               "Eateste/intake-private",
-              "Eateste/intake-private-missing",
           )
           LOOKBACK = datetime.timedelta(hours=24)
           PAGE_SIZE = 50
