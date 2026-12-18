@@ -1,0 +1,122 @@
+name: Add compact issues to project
+
+# Adds issues opened in Eateste/compact during the last 24 hours to
+# Midnight Commitments and Tracking (#88). Eateste cannot call a private
+# reusable workflow in this organization, so this workflow polls the public
+# repository instead. Issues already on the project, archived included, are
+# skipped; older issues are not backfilled.
+#
+# Authenticates as the App used by add-issue-to-project.yml. Its installation
+# must cover this repository; the token carries organization Projects
+# read/write only.
+
+on:
+  schedule:
+    - cron: "4,19,34,49 * * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: compact-issue-intake
+  cancel-in-progress: false
+
+jobs:
+  add-to-project:
+    name: Add compact issues to project
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Mint project token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.PROJECT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROJECT_APP_PRIVATE_KEY }}
+          owner: Eateste
+          repositories: .github
+          permission-organization-projects: write
+
+      - name: Add new compact issues
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        shell: python
+        run: |
+          import datetime
+          import json
+          import os
+          import subprocess
+
+          ORGANIZATION = "Eateste"
+          PROJECT_NUMBER = 1
+          SOURCE_OWNER = "Eateste"
+          SOURCE_NAME = "intake-public"
+          LOOKBACK = datetime.timedelta(hours=24)
+          PAGE_SIZE = 50
+
+          PROJECT = """query($organization: String!, $number: Int!) {
+            organization(login: $organization) { projectV2(number: $number) { id } }
+          }"""
+          ISSUES = """query($owner: String!, $name: String!, $first: Int!) {
+            repository(owner: $owner, name: $name) {
+              issues(first: $first, orderBy: {field: CREATED_AT, direction: DESC}) {
+                nodes {
+                  id number createdAt
+                  projectItems(first: 100, includeArchived: true) { nodes { project { id } } }
+                }
+              }
+            }
+          }"""
+          ADD = """mutation($project: ID!, $issue: ID!) {
+            addProjectV2ItemById(input: {projectId: $project, contentId: $issue}) { item { id } }
+          }"""
+
+
+          def api(query, **variables):
+              result = subprocess.run(
+                  ["gh", "api", "graphql", "--input", "-"],
+                  input=json.dumps({"query": query, "variables": variables}),
+                  text=True, capture_output=True, timeout=90,
+              )
+              try:
+                  payload = json.loads(result.stdout)
+              except ValueError:
+                  payload = {}
+              if result.returncode or payload.get("errors") or not payload.get("data"):
+                  raise RuntimeError("GitHub API request failed: " + (result.stderr.strip() or "no data returned"))
+              return payload["data"]
+
+
+          def created(issue):
+              return datetime.datetime.fromisoformat(issue["createdAt"].replace("Z", "+00:00"))
+
+
+          def run(now):
+              project = api(PROJECT, organization=ORGANIZATION, number=PROJECT_NUMBER)["organization"]["projectV2"]
+              if not project:
+                  raise RuntimeError(f"Project {ORGANIZATION} #{PROJECT_NUMBER} is not accessible")
+              repository = api(ISSUES, owner=SOURCE_OWNER, name=SOURCE_NAME, first=PAGE_SIZE)["repository"]
+              if not repository:
+                  raise RuntimeError(f"{SOURCE_OWNER}/{SOURCE_NAME} is not accessible")
+              recent = [i for i in repository["issues"]["nodes"] if created(i) >= now - LOOKBACK]
+              if len(recent) == PAGE_SIZE:
+                  raise RuntimeError(f"{PAGE_SIZE} or more issues in the lookback window; raise PAGE_SIZE")
+              added = []
+              for issue in recent:
+                  if any(item["project"]["id"] == project["id"] for item in issue["projectItems"]["nodes"]):
+                      continue
+                  item = api(ADD, project=project["id"], issue=issue["id"])["addProjectV2ItemById"]
+                  if not (item and item.get("item") and item["item"].get("id")):
+                      raise RuntimeError(f"GitHub did not confirm project membership for #{issue['number']}")
+                  added.append(issue["number"])
+              return len(recent), added
+
+
+          if __name__ == "__main__":
+              count, added = run(datetime.datetime.now(datetime.timezone.utc))
+              message = (f"{count} {SOURCE_OWNER}/{SOURCE_NAME} issues opened in the last 24 hours; "
+                         f"added to project #{PROJECT_NUMBER}: {', '.join(f'#{n}' for n in added) or 'none'}.")
+              print(message)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  summary.write(message + "\n")
