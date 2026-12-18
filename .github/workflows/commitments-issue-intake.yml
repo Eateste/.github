@@ -1,14 +1,15 @@
-name: Add compact issues to project
+name: Add new issues to Midnight Commitments and Tracking
 
-# Adds issues opened in Eateste/compact during the last 24 hours to
-# Midnight Commitments and Tracking (#88). Eateste cannot call a private
-# reusable workflow in this organization, so this workflow polls the public
-# repository instead. Issues already on the project, archived included, are
-# skipped; older issues are not backfilled.
+# Adds issues opened during the last 24 hours in the SOURCES repositories to
+# Midnight Commitments and Tracking (#88). Issues already on the project,
+# archived included, are skipped; older issues are not backfilled. Native
+# auto-add rules on the project cover midnight-node, midnight-ledger, midnight-zk
+# and midnight-indexer. A source that cannot be read is reported after the other
+# sources are processed, and the run fails.
 #
-# Authenticates as the App used by add-issue-to-project.yml. Its installation
-# must cover this repository; the token carries organization Projects
-# read/write only.
+# Authenticates as a dedicated GitHub App with Issues read and organization
+# Projects read/write, installed on the private sources only; public sources are
+# read without an installation. The App key is used only in this repository.
 
 on:
   schedule:
@@ -18,12 +19,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: compact-issue-intake
+  group: commitments-issue-intake
   cancel-in-progress: false
 
 jobs:
   add-to-project:
-    name: Add compact issues to project
+    name: Add new issues to project
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
@@ -35,10 +36,11 @@ jobs:
           client-id: ${{ secrets.PROJECT_APP_CLIENT_ID }}
           private-key: ${{ secrets.PROJECT_APP_PRIVATE_KEY }}
           owner: Eateste
-          repositories: .github
+          repositories: intake-private
+          permission-issues: read
           permission-organization-projects: write
 
-      - name: Add new compact issues
+      - name: Add new issues
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
         shell: python
@@ -50,8 +52,11 @@ jobs:
 
           ORGANIZATION = "Eateste"
           PROJECT_NUMBER = 1
-          SOURCE_OWNER = "Eateste"
-          SOURCE_NAME = "intake-public"
+          SOURCES = (
+              "Eateste/intake-public",
+              "Eateste/intake-private",
+              "Eateste/intake-private-missing",
+          )
           LOOKBACK = datetime.timedelta(hours=24)
           PAGE_SIZE = 50
 
@@ -92,31 +97,56 @@ jobs:
               return datetime.datetime.fromisoformat(issue["createdAt"].replace("Z", "+00:00"))
 
 
-          def run(now):
+          def project_id():
               project = api(PROJECT, organization=ORGANIZATION, number=PROJECT_NUMBER)["organization"]["projectV2"]
               if not project:
-                  raise RuntimeError(f"Project {ORGANIZATION} #{PROJECT_NUMBER} is not accessible")
-              repository = api(ISSUES, owner=SOURCE_OWNER, name=SOURCE_NAME, first=PAGE_SIZE)["repository"]
+                  raise RuntimeError(f"project {ORGANIZATION} #{PROJECT_NUMBER} is not accessible")
+              return project["id"]
+
+
+          def intake(project, source, now):
+              owner, name = source.split("/")
+              repository = api(ISSUES, owner=owner, name=name, first=PAGE_SIZE)["repository"]
               if not repository:
-                  raise RuntimeError(f"{SOURCE_OWNER}/{SOURCE_NAME} is not accessible")
+                  raise RuntimeError("repository is not accessible")
               recent = [i for i in repository["issues"]["nodes"] if created(i) >= now - LOOKBACK]
               if len(recent) == PAGE_SIZE:
                   raise RuntimeError(f"{PAGE_SIZE} or more issues in the lookback window; raise PAGE_SIZE")
               added = []
               for issue in recent:
-                  if any(item["project"]["id"] == project["id"] for item in issue["projectItems"]["nodes"]):
+                  if any(item["project"]["id"] == project for item in issue["projectItems"]["nodes"]):
                       continue
-                  item = api(ADD, project=project["id"], issue=issue["id"])["addProjectV2ItemById"]
+                  item = api(ADD, project=project, issue=issue["id"])["addProjectV2ItemById"]
                   if not (item and item.get("item") and item["item"].get("id")):
                       raise RuntimeError(f"GitHub did not confirm project membership for #{issue['number']}")
                   added.append(issue["number"])
               return len(recent), added
 
 
-          if __name__ == "__main__":
-              count, added = run(datetime.datetime.now(datetime.timezone.utc))
-              message = (f"{count} {SOURCE_OWNER}/{SOURCE_NAME} issues opened in the last 24 hours; "
-                         f"added to project #{PROJECT_NUMBER}: {', '.join(f'#{n}' for n in added) or 'none'}.")
-              print(message)
+          def run(now):
+              project = project_id()
+              report, failures = [], []
+              for source in SOURCES:
+                  try:
+                      count, added = intake(project, source, now)
+                  except RuntimeError as error:
+                      failures.append(f"{source}: {error}")
+                      continue
+                  numbers = ", ".join(f"#{n}" for n in added) or "none"
+                  report.append(f"{source}: {count} opened in the last 24 hours; added {numbers}")
+              return report, failures
+
+
+          def main(now):
+              report, failures = run(now)
+              for line in report:
+                  print(line)
+              for failure in failures:
+                  print(f"::error::{failure}")
               with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-                  summary.write(message + "\n")
+                  summary.write("\n".join(report + [f"FAILED {f}" for f in failures]) + "\n")
+              return 1 if failures else 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main(datetime.datetime.now(datetime.timezone.utc)))
